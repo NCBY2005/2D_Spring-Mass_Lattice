@@ -3,6 +3,7 @@ import matplotlib.pyplot as plt
 from matplotlib.widgets import Slider
 from matplotlib.collections import LineCollection
 from scipy.integrate import solve_ivp
+from scipy.linalg import eigh
 import ipywidgets as widgets
 import matplotlib.animation as animation
 from IPython.display import display, HTML
@@ -293,3 +294,175 @@ def draw_solution(sol, positions, a):
     plt.close(fig)
 
     return HTML(anim.to_jshtml())
+
+
+###########################################################################################################
+
+class LagrangianLattice:
+    def __init__(self, Nx, Ny, m=1., k=1., a=1.):
+        if Nx < 1 or Ny < 1 or min(m, k, a) <= 0:
+            raise ValueError('Lattice dimensions and physical parameters must be positive.')
+        self.Nx, self.Ny = Nx, Ny
+        self.N = Nx * Ny
+        self.ndof = 2 * self.N
+        self.m, self.k, self.a = m, k, a
+        X, Y = np.meshgrid(np.arange(Nx)*a, np.arange(Ny)*a, indexing='ij')
+        self.R_eq = np.stack([X, Y], axis=-1).astype(float)
+        self.M = m * np.eye(self.ndof)
+        sites = np.arange(self.N).reshape(Nx, Ny)
+        # Every undirected bond occurs once. No boundary anchors.
+        self.alpha = np.concatenate([sites[:-1,:].ravel(), sites[:,:-1].ravel()])
+        self.beta = np.concatenate([sites[1:,:].ravel(), sites[:,1:].ravel()])
+        self.q_eq = np.zeros(self.ndof)
+
+    def positions(self, q):
+        q = np.asarray(q)
+        return self.R_eq + q.reshape(*q.shape[:-1], self.Nx, self.Ny, 2)
+
+    def bonds(self, q):
+        r = self.positions(q).reshape(self.N, 2)
+        return r[self.beta] - r[self.alpha]
+
+    def kinetic_energy(self, qdot):
+        return 0.5 * qdot @ self.M @ qdot
+
+    def bond_energies(self, q):
+        lengths = np.linalg.norm(self.bonds(q), axis=1)
+        return 0.5 * self.k * (lengths - self.a)**2
+
+    def potential_energy(self, q):
+        return self.bond_energies(q).sum()
+
+    def lagrangian(self, q, qdot):
+        return self.kinetic_energy(qdot) - self.potential_energy(q)
+
+    def energy(self, q, qdot):
+        return self.kinetic_energy(qdot) + self.potential_energy(q)
+
+    def _bond_geometry(self, q):
+        d = self.bonds(q)
+        l = np.linalg.norm(d, axis=1)
+        if np.any(l <= 1e-12 * self.a):
+            raise ValueError('A spring has nearly zero length; its direction is undefined.')
+        return l, d / l[:, None]
+
+    def potential_gradient(self, q):
+        """Analytic gradient of U, not an independently specified force law."""
+        l, n = self._bond_geometry(q)
+        g_bond = self.k * (l - self.a)[:, None] * n
+        g = np.zeros((self.N, 2))
+        np.add.at(g, self.alpha, -g_bond)
+        np.add.at(g, self.beta, g_bond)
+        return g.ravel()
+
+    def generalized_force(self, q):
+        return -self.potential_gradient(q)
+
+    def stiffness_matrix(self, q=None):
+        """Exact Hessian of U at any nonsingular configuration."""
+        if q is None:
+            q = self.q_eq
+        l, n = self._bond_geometry(q)
+        nn = n[:, :, None] * n[:, None, :]
+        H = self.k * (nn + (1 - self.a/l)[:,None,None] * (np.eye(2)-nn))
+        K = np.zeros((self.ndof, self.ndof))
+        for alpha, beta, h in zip(self.alpha, self.beta, H):
+            A, B = slice(2*alpha, 2*alpha+2), slice(2*beta, 2*beta+2)
+            K[A,A] += h
+            K[B,B] += h
+            K[A,B] -= h
+            K[B,A] -= h
+        return K
+
+    def equations_of_motion(self, t, state):
+        q, qdot = state.reshape(2, self.ndof)
+        # M = m I, so solving M qddot = -grad U reduces to division by m.
+        qddot = -self.potential_gradient(q) / self.m
+        return np.concatenate([qdot, qddot])
+
+    def solve(self, q0, qdot0=None, t_span=(0,20), frames=500, linear=False):
+        q0 = np.asarray(q0, dtype=float).reshape(self.ndof)
+        qdot0 = np.zeros_like(q0) if qdot0 is None else np.asarray(qdot0, dtype=float).reshape(self.ndof)
+        rhs = self.equations_of_motion
+        if linear:
+            K = self.stiffness_matrix()
+            def rhs(t, state):
+                q, qdot = state.reshape(2, self.ndof)
+                return np.concatenate([qdot, -(K @ q)/self.m])
+        sol = solve_ivp(rhs, t_span, np.concatenate([q0, qdot0]),
+                        t_eval=np.linspace(*t_span, frames), rtol=1e-9, atol=1e-11)
+        if not sol.success:
+            raise RuntimeError(sol.message)
+        q, qdot = np.split(sol.y.T, 2, axis=1)
+        return sol, q, qdot
+
+    def normal_modes(self):
+        """Return squared frequencies, frequencies, mass-normalized eigenvectors."""
+        eigenvalues, eigenvectors = eigh(self.stiffness_matrix(), self.M)
+        tol = 100 * np.finfo(float).eps * max(1., np.max(np.abs(eigenvalues)))
+        if np.any(eigenvalues < -tol):
+            raise ValueError('Negative squared frequencies: unstable equilibrium.')
+        eigenvalues[np.abs(eigenvalues) <= tol] = 0.
+        return eigenvalues, np.sqrt(eigenvalues), eigenvectors
+
+    def local_potential_energy(self, q):
+        """Split each bond's energy equally between its two endpoints."""
+        e = self.bond_energies(q)
+        local = np.zeros(self.N)
+        np.add.at(local, self.alpha, e/2)
+        np.add.at(local, self.beta, e/2)
+        return local.reshape(self.Nx, self.Ny)
+
+    def frozen_neighbor_potential(self, site, dx, dy):
+        """Energy cost for moving one site while every other site stays at equilibrium."""
+        i,j = site
+        if not (0 <= i < self.Nx and 0 <= j < self.Ny):
+            raise IndexError('Site outside lattice.')
+        dx, dy = np.broadcast_arrays(dx, dy)
+        value = np.zeros_like(dx, dtype=float)
+        for di,dj in [(1,0),(-1,0),(0,1),(0,-1)]:
+            if 0 <= i+di < self.Nx and 0 <= j+dj < self.Ny:
+                length = np.hypot(di*self.a-dx, dj*self.a-dy)
+                value += 0.5*self.k*(length-self.a)**2
+        return value
+
+    def plot_potential_field(self, q):
+        X,Y = self.R_eq[...,0], self.R_eq[...,1]
+        fig, ax = plt.subplots(figsize=(8,6), subplot_kw={'projection':'3d'})
+        s = ax.plot_surface(X,Y,self.local_potential_energy(q),cmap='jet',edgecolor='black')
+        ax.set(xlabel='Equilibrium x', ylabel='Equilibrium y', zlabel='Local energy', title='Potential energy distribution')
+        fig.colorbar(s, ax=ax, shrink=.6)
+        plt.show()
+
+    def plot_eff_potential_field(self):
+        """Piecewise frozen-neighbor energy, plotted in the lattice plane."""
+        x = np.linspace(-self.a/2,(self.Nx-.5)*self.a,150)
+        y = np.linspace(-self.a/2,(self.Ny-.5)*self.a,150)
+        X,Y = np.meshgrid(x,y,indexing='ij')
+        I = np.clip(np.rint(X/self.a).astype(int),0,self.Nx-1)
+        J = np.clip(np.rint(Y/self.a).astype(int),0,self.Ny-1)
+        U = np.zeros_like(X)
+        for i in range(self.Nx):
+            for j in range(self.Ny):
+                mask = (I==i)&(J==j)
+                U[mask] = self.frozen_neighbor_potential((i,j),X[mask]-i*self.a,Y[mask]-j*self.a)
+        fig, ax = plt.subplots(figsize=(10,7),subplot_kw={'projection':'3d'})
+        s = ax.plot_surface(X,Y,U,cmap='jet',linewidth=0)
+        ax.scatter(self.R_eq[...,0],self.R_eq[...,1],np.zeros((self.Nx,self.Ny)),color='black',s=20)
+        ax.set(xlabel='x',ylabel='y',zlabel='Energy cost',title='Frozen-neighbor potential (piecewise by nearest site)')
+        fig.colorbar(s,ax=ax,shrink=.6)
+        plt.show()
+
+    def draw_mode(self, mode, amplitude=.3):
+        u = np.asarray(mode).reshape(self.Nx,self.Ny,2)
+        scale = np.max(np.linalg.norm(u,axis=-1))
+        if scale == 0:
+            raise ValueError('Cannot draw a zero vector.')
+        u = amplitude*u/scale
+        fig,ax = plt.subplots(figsize=(6,6))
+        X,Y = self.R_eq[...,0],self.R_eq[...,1]
+        ax.scatter(X,Y,color='black',s=15)
+        ax.quiver(X,Y,u[...,0],u[...,1],angles='xy',scale_units='xy',scale=1,color='royalblue')
+        ax.set_aspect('equal'); ax.set_title('Normal-mode displacement pattern')
+        ax.set_xlim(-self.a,(self.Nx)*self.a); ax.set_ylim(-self.a,self.Ny*self.a)
+        plt.show()
